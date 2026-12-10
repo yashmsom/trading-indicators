@@ -11,15 +11,16 @@ Spots candles where trading activity suddenly jumps far above normal.
 - **Works everywhere:** stocks, futures, crypto and gold, on any timeframe.
 - **Alerts included,** so you don't have to watch every chart.
 
-## 2. Supply & Demand Zones
+## 2. Supply & Demand + Dynamic Trend
 
-Finds the price areas where big moves begin.
+Finds the price areas where big moves begin, and shows the trend across timeframes.
 
 - **No more drawing zones by hand.** Key buying and selling areas are drawn for you automatically.
+- **Static and dynamic zones.** You get both fixed supply and demand zones and dynamic zones that move with the trend.
 - **Focus on the best zones.** Each zone is rated for strength.
 - **A clean chart.** Zones that no longer matter disappear on their own.
-- **Higher-timeframe view.** See where price sits within its bigger range.
-- **Alerts included** for new zones.
+- **Trend at a glance.** See whether each timeframe, from 5-minute to monthly, is bullish or bearish in one table, with an arrow on the chart when the trend flips.
+- **Alerts included** for new zones and trend changes.
 
 ## Better together
 
