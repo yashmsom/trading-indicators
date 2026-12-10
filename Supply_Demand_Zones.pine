@@ -1,0 +1,700 @@
+//@version=6
+// =============================================================================
+// SUPPLY & DEMAND ZONES
+// Open-source TradingView indicator by Yash Mehta.
+// For education and research only. Not investment advice.
+//
+//   THE CURVE
+//       supply high  ---------------------  1.0   HIGH OF CURVE (top fifth)
+//                    ---------------------  0.8
+//                    ---------------------  0.6
+//                    ---------------------  0.4
+//                    ---------------------  0.2
+//       demand low   ---------------------  0.0   LOW OF CURVE (bottom fifth)
+//
+// ZONE BOUNDS (base run present)
+//   SUPPLY : top = max(base high, LEG-OUT high)   bottom = base low
+//   DEMAND : bottom = min(base low, LEG-OUT low)  top = base high
+//   Leg-in never contributes. Pivot zones keep their own rule.
+//
+// CANDLE CLASSIFICATION (body% = |close-open| / (high-low))
+//   BORING / BASE : body% < 50     EXCITING : >= 50     EXPLOSIVE : > 70
+//
+// GOLDEN RULE  the two legs must overlap in price:
+//              legOut.high > legIn.low  AND  legOut.low < legIn.high
+//
+// INVALIDATION  DEMAND dies on a same-TF close BELOW the zone low
+//               SUPPLY dies on a same-TF close ABOVE the zone high
+// =============================================================================
+
+indicator("Supply & Demand Zones", "S&D Zones", overlay = true, max_boxes_count = 500, max_labels_count = 500, max_lines_count = 500)
+
+// ============================== INPUTS =======================================
+
+grpU = "CURVE  (5-part split)"
+curveOn      = input.bool(true,  "Draw the curve", group = grpU)
+curveSrc     = input.string("Auto by chart timeframe", "Curve source", options = ["Auto by chart timeframe", "Chart timeframe", "Fixed timeframe"], group = grpU)
+curveFixTF   = input.timeframe("D", "   Fixed timeframe (when source = Fixed)", group = grpU)
+map5         = input.timeframe("D", "Auto:  5-min chart and below   ->", group = grpU)
+map15        = input.timeframe("W", "Auto:  above 5-min up to 15m   ->", group = grpU)
+map60        = input.timeframe("M", "Auto:  above 15m up to 1-hour  ->", group = grpU)
+skipBroken   = input.bool(true,  "Curve skips zones price has already traded beyond", group = grpU)
+curveUseLive = input.bool(false, "ALWAYS let the live zone feed the curve (off = only when that side has no confirmed zone)", group = grpU)
+hideBoxes    = input.bool(true,  "Hide the zone boxes while the curve is on", group = grpU)
+showMids     = input.bool(false, "Show the 3 inner division lines (0.2 / 0.4 / 0.6 / 0.8)", group = grpU)
+curveLbl     = input.bool(true,  "Label the two bands", group = grpU)
+colHiBand    = input.color(color.new(#D85A30, 80), "High of curve", group = grpU, inline = "c1")
+colLoBand    = input.color(color.new(#1D9E75, 80), "Low of curve",  group = grpU, inline = "c1")
+colMid       = input.color(color.new(color.gray, 55), "Division lines", group = grpU)
+
+grpC = "Candle classification"
+boringPct    = input.float(50.0, "Boring / base  : body % of range <",  minval = 1,  maxval = 99, step = 1,   group = grpC)
+explosivePct = input.float(70.0, "Explosive      : body % of range >",  minval = 1,  maxval = 99, step = 1,   group = grpC)
+reqExplosive = input.bool(false, "Leg-out must be EXPLOSIVE (not just exciting)",                              group = grpC)
+reqExplIn    = input.bool(false, "Leg-in must be EXPLOSIVE too",                                               group = grpC)
+
+grpZ = "Zone engine"
+maxBase      = input.int(6,     "Max base candles allowed in a zone", minval = 1, maxval = 10,                 group = grpZ)
+legOutExtend = input.bool(true, "Leg-out extends the zone on its own side",                                    group = grpZ)
+useGolden    = input.bool(true, "Enforce the golden rule (leg-in / leg-out overlap)",                          group = grpZ)
+allowPivot   = input.bool(true, "Allow pivot zones (zero base candles)",                                       group = grpZ)
+pivotAplus   = input.bool(true, "Pivot can be graded A+ (on 1.2x leg-out rule alone)",                         group = grpZ)
+skipDup      = input.bool(true, "Skip an exact duplicate of a live zone",                                      group = grpZ)
+allowLive    = input.bool(true, "Form zones on the live (unclosed) candle too",                                group = grpZ)
+storeCap     = input.int(60,    "Live zones held in memory per timeframe", minval = 10, maxval = 200,          group = grpZ)
+
+grpD = "What to draw"
+zonePick     = input.string("Latest formed", "Which zones to draw", options = ["Latest formed", "Nearest to price"], group = grpD)
+nearN        = input.int(2,    "Zones to draw per side, per TF", minval = 1, maxval = 5,                       group = grpD)
+showDemand   = input.bool(true, "Show demand zones",                                                           group = grpD)
+showSupply   = input.bool(true, "Show supply zones",                                                           group = grpD)
+minGrade     = input.string("C", "Minimum grade to keep", options = ["A+", "A", "B", "C"],                     group = grpD)
+
+grpT = "Timeframes  (zone boxes)"
+useChart = input.bool(true,  "Chart timeframe",                            group = grpT, inline = "t0")
+useTF1   = input.bool(true,  "",       group = grpT, inline = "t1")
+tf1      = input.timeframe("60",  "TF 1", group = grpT, inline = "t1")
+useTF2   = input.bool(true,  "",       group = grpT, inline = "t2")
+tf2      = input.timeframe("D",   "TF 2", group = grpT, inline = "t2")
+useTF3   = input.bool(true,  "",       group = grpT, inline = "t3")
+tf3      = input.timeframe("W",   "TF 3", group = grpT, inline = "t3")
+useTF4   = input.bool(false, "",       group = grpT, inline = "t4")
+tf4      = input.timeframe("M",   "TF 4", group = grpT, inline = "t4")
+useTF5   = input.bool(false, "",       group = grpT, inline = "t5")
+tf5      = input.timeframe("3M",  "TF 5", group = grpT, inline = "t5")
+
+grpS = "Style"
+colAplusD = input.color(color.new(#1D9E75, 78), "Demand  A+", group = grpS, inline = "d1")
+colAD     = input.color(color.new(#1D9E75, 85), "A",          group = grpS, inline = "d1")
+colBD     = input.color(color.new(#5DCAA5, 90), "B",          group = grpS, inline = "d2")
+colCD     = input.color(color.new(#5DCAA5, 93), "C",          group = grpS, inline = "d2")
+colAplusS = input.color(color.new(#D85A30, 78), "Supply  A+", group = grpS, inline = "s1")
+colAS     = input.color(color.new(#D85A30, 85), "A",          group = grpS, inline = "s1")
+colBS     = input.color(color.new(#F0997B, 90), "B",          group = grpS, inline = "s2")
+colCS     = input.color(color.new(#F0997B, 93), "C",          group = grpS, inline = "s2")
+showText  = input.bool(true,  "Label each zone (side / grade / pattern / TF)", group = grpS)
+txtSize   = input.string("small", "Label size", options = ["tiny", "small", "normal"], group = grpS)
+anchorLeft= input.bool(true,  "Anchor box at the zone's origin bar (off = draw near current price only)", group = grpS)
+showTable = input.bool(true,  "Show live-zone counter table", group = grpS)
+paintBase = input.bool(true,  "Colour boring/base candles on the chart TF", group = grpS)
+
+grpA = "Alerts"
+alertNew   = input.bool(true, "Alert on new zone formed",          group = grpA)
+alertDead  = input.bool(true, "Alert on zone invalidated",         group = grpA)
+alertTouch = input.bool(true, "Alert on price entering a drawn zone", group = grpA)
+alertBand  = input.bool(true, "Alert on price entering a curve band", group = grpA)
+
+grpG = "Debug  (chart timeframe only)"
+markRejects = input.bool(false, "Label every rejected pattern on the chart",     group = grpG)
+markStored  = input.bool(false, "  also tick the candles that DID store a zone", group = grpG)
+showLog     = input.bool(false, "Event log  : every candidate candle + verdict", group = grpG)
+logAll      = input.bool(false, "  include candles that were never candidates",  group = grpG)
+showDump    = input.bool(false, "Store dump : every live zone the engine holds", group = grpG)
+
+// ===================== WHICH TIMEFRAME FEEDS THE CURVE =======================
+
+chartSecs = timeframe.in_seconds(timeframe.period)
+autoTF    = chartSecs <= 300 ? map5 : chartSecs <= 900 ? map15 : chartSecs <= 3600 ? map60 : timeframe.period
+curveTF   = curveSrc == "Chart timeframe" ? timeframe.period : curveSrc == "Fixed timeframe" ? curveFixTF : autoTF
+
+// one chart bar in milliseconds — used for time-based fallback offsets
+barMs = chartSecs * 1000
+
+// ============================== HELPERS ======================================
+
+gradeTxt(int g) =>
+    g == 0 ? "A+" : g == 1 ? "A" : g == 2 ? "B" : "C"
+
+minGradeN() =>
+    minGrade == "A+" ? 0 : minGrade == "A" ? 1 : minGrade == "B" ? 2 : 3
+
+txtSz() =>
+    txtSize == "tiny" ? size.tiny : txtSize == "normal" ? size.normal : size.small
+
+pickLatest() =>
+    zonePick == "Latest formed"
+
+zoneCol(bool isDem, int g) =>
+    isDem ? (g == 0 ? colAplusD : g == 1 ? colAD : g == 2 ? colBD : colCD) : (g == 0 ? colAplusS : g == 1 ? colAS : g == 2 ? colBS : colCS)
+
+bordCol(bool isDem) =>
+    isDem ? color.new(#0F6E56, 30) : color.new(#993C1D, 30)
+
+bodyPct(float o, float h, float l, float c) =>
+    rng = h - l
+    rng <= 0 ? 0.0 : math.abs(c - o) / rng * 100.0
+
+isBoringC(float o, float h, float l, float c) =>
+    bodyPct(o, h, l, c) < boringPct
+
+isExplosiveC(float o, float h, float l, float c) =>
+    bodyPct(o, h, l, c) > explosivePct
+
+patName(bool isDem, bool inUp, int baseN) =>
+    baseN == 0 ? (isDem ? "PIVOT RALLY" : "PIVOT DROP") : isDem ? (inUp ? "RBR" : "DBR") : (inUp ? "RBD" : "DBD")
+
+whyTxt(int r) =>
+    string s = "?"
+    if r == 0
+        s := "STORED"
+    else if r == 1
+        s := "buffer < 3 candles"
+    else if r == 2
+        s := "leg-out is boring"
+    else if r == 3
+        s := "base run too long"
+    else if r == 4
+        s := "no leg-in in buffer"
+    else if r == 5
+        s := "leg-in is boring"
+    else if r == 6
+        s := "pivot blocked"
+    else if r == 7
+        s := "GOLDEN RULE fail"
+    else if r == 8
+        s := "bad bounds"
+    else if r == 9
+        s := "grade below filter"
+    else if r == 10
+        s := "side hidden"
+    else if r == 11
+        s := "duplicate of live"
+    else if r == 12
+        s := "born dead"
+    s
+
+dstr(int t) =>
+    str.format_time(t, "dd MMM", syminfo.timezone)
+
+// =============================================================================
+// DETECTION — pure function, no state. Last element of the arrays is the leg-out.
+// `ab` holds each candle's OPEN TIME; the returned anchor `lft` is a time.
+// =============================================================================
+
+detectZone(array<float> ao, array<float> ah, array<float> al, array<float> ac, array<int> ab) =>
+    bool   ok    = false
+    int    why   = 1
+    float  zTop  = na
+    float  zBot  = na
+    bool   isDem = false
+    int    g     = 3
+    string pat   = ""
+    int    lft   = na
+    int    nBase = 0
+
+    n = array.size(ao)
+    if n >= 3
+        why := 2
+        iOut = n - 1
+        oOut = array.get(ao, iOut), hOut = array.get(ah, iOut)
+        lOut = array.get(al, iOut), cOut = array.get(ac, iOut)
+
+        if not isBoringC(oOut, hOut, lOut, cOut) and (not reqExplosive or isExplosiveC(oOut, hOut, lOut, cOut))
+            why := 3
+            baseN = 0
+            i = iOut - 1
+            busy = true
+            while busy and i >= 0 and baseN <= maxBase
+                if isBoringC(array.get(ao, i), array.get(ah, i), array.get(al, i), array.get(ac, i))
+                    baseN += 1
+                    i -= 1
+                else
+                    busy := false
+
+            iIn = i
+            nBase := baseN
+
+            if not busy and baseN <= maxBase
+                why := 4
+                if iIn >= 0
+                    why := 5
+                    oIn = array.get(ao, iIn), hIn = array.get(ah, iIn)
+                    lIn = array.get(al, iIn), cIn = array.get(ac, iIn)
+
+                    legInOk = not isBoringC(oIn, hIn, lIn, cIn) and (not reqExplIn or isExplosiveC(oIn, hIn, lIn, cIn))
+                    outUp   = cOut > oOut
+                    inUp    = cIn  > oIn
+                    dem     = outUp
+                    pivot   = baseN == 0
+                    pivotOk = not pivot or (allowPivot and (inUp != outUp))
+                    goldOk  = not useGolden or ((hOut > lIn) and (lOut < hIn))
+
+                    if legInOk
+                        why := 6
+                        if pivotOk
+                            why := 7
+                            if goldOk
+                                why := 8
+                                float bHi = -1e18
+                                float bLo =  1e18
+                                if baseN > 0
+                                    for k = iIn + 1 to iOut - 1
+                                        bHi := math.max(bHi, array.get(ah, k))
+                                        bLo := math.min(bLo, array.get(al, k))
+
+                                float zt = na
+                                float zb = na
+                                if baseN > 0
+                                    if dem
+                                        zt := bHi
+                                        zb := legOutExtend ? math.min(bLo, lOut) : bLo
+                                    else
+                                        zt := legOutExtend ? math.max(bHi, hOut) : bHi
+                                        zb := bLo
+                                else if dem
+                                    zb := math.min(lIn, lOut)
+                                    zt := math.max(math.min(oIn, cIn), math.min(oOut, cOut))
+                                else
+                                    zt := math.max(hIn, hOut)
+                                    zb := math.min(math.max(oIn, cIn), math.max(oOut, cOut))
+
+                                if not na(zt) and not na(zb) and zt > zb
+                                    rngIn  = hIn  - lIn
+                                    rngOut = hOut - lOut
+                                    bigOut = rngOut >= 1.2 * rngIn
+                                    mid50  = lIn + 0.5 * rngIn
+
+                                    int gg = 3
+                                    if baseN == 0
+                                        gg := (pivotAplus and bigOut) ? 0 : 1
+                                    else
+                                        aPlus = baseN <= 2 and bigOut and (dem ? (bLo < math.min(lIn, lOut) and bHi < mid50) : (bHi > math.max(hIn, hOut) and bLo > mid50))
+                                        gg := aPlus ? 0 : baseN <= 2 ? 1 : baseN == 3 ? 2 : 3
+
+                                    ok    := true
+                                    why   := 0
+                                    zTop  := zt
+                                    zBot  := zb
+                                    isDem := dem
+                                    g     := gg
+                                    pat   := patName(dem, inUp, baseN)
+                                    lft   := baseN > 0 ? array.get(ab, iIn + 1) : array.get(ab, iOut - 1)
+
+    [ok, why, zTop, zBot, isDem, g, pat, lft, nBase]
+
+// =============================================================================
+// ENGINE — one call site per timeframe.
+//   tt        : OPEN TIME of the closed candle being pushed
+//   lt        : OPEN TIME of the live candle
+//   drawZones : draw this timeframe's zone boxes
+//   drawCurve : this call site owns the curve
+// All drawings are positioned by TIME (xloc.bar_time), never by bar index.
+// =============================================================================
+
+engine(bool trig, float o, float h, float l, float c, int tt, float lo, float lh, float ll, float lc, int lt, string tfLbl, bool enabled, bool dbg, bool drawZones, bool drawCurve) =>
+    var array<float> ao = array.new_float(0)
+    var array<float> ah = array.new_float(0)
+    var array<float> al = array.new_float(0)
+    var array<float> ac = array.new_float(0)
+    var array<int>   ab = array.new_int(0)       // candle OPEN TIMES
+
+    var array<float>  zTopA  = array.new_float(0)
+    var array<float>  zBotA  = array.new_float(0)
+    var array<bool>   zDemA  = array.new_bool(0)
+    var array<int>    zGrdA  = array.new_int(0)
+    var array<string> zPatA  = array.new_string(0)
+    var array<int>    zBarA  = array.new_int(0)  // anchor TIME (base run start)
+    var array<int>    zFrmA  = array.new_int(0)  // chart bar_index at formation (ranking only)
+    var array<int>    zTimA  = array.new_int(0)  // chart time at formation (display)
+    var array<int>    zBseA  = array.new_int(0)
+    var array<bool>   zInA   = array.new_bool(0)
+
+    var array<string> logA = array.new_string(0)
+    var array<string> logB = array.new_string(0)
+
+    // box pool : 0-9 stored zones, 10-11 live zones, 12-13 curve bands
+    var array<box> pool = array.new<box>(0)
+    if array.size(pool) == 0
+        for k = 0 to 13
+            array.push(pool, box.new(time, close, time, close, xloc = xloc.bar_time, extend = extend.right, bgcolor = color.new(color.gray, 100), border_color = color.new(color.gray, 100), text_size = txtSz(), text_halign = text.align_left))
+
+    var array<line> mline = array.new<line>(0)
+    if array.size(mline) == 0
+        for k = 0 to 2
+            array.push(mline, line.new(time, close, time, close, xloc = xloc.bar_time, extend = extend.right, color = color.new(color.gray, 100), style = line.style_dotted))
+
+    var bool inHiBand = false
+    var bool inLoBand = false
+
+    // ------------------------------------------------------- confirmed candle
+    if trig and enabled and not na(o) and not na(h) and not na(l) and not na(c) and not na(tt)
+        array.push(ao, o), array.push(ah, h), array.push(al, l), array.push(ac, c), array.push(ab, tt)
+        while array.size(ao) > 14
+            array.shift(ao), array.shift(ah), array.shift(al), array.shift(ac), array.shift(ab)
+
+        if array.size(zTopA) > 0
+            for i = array.size(zTopA) - 1 to 0
+                dem = array.get(zDemA, i)
+                dead = dem ? c < array.get(zBotA, i) : c > array.get(zTopA, i)
+                if dead
+                    if alertDead
+                        alert(tfLbl + " " + (dem ? "DEMAND" : "SUPPLY") + " zone " + gradeTxt(array.get(zGrdA, i)) + " INVALIDATED @ " + str.tostring(c, format.mintick), alert.freq_once_per_bar)
+                    if dbg
+                        array.push(logA, dstr(time))
+                        array.push(logB, "KILLED " + (dem ? "D " : "S ") + str.tostring(array.get(zBotA, i), format.mintick) + "-" + str.tostring(array.get(zTopA, i), format.mintick))
+                    array.remove(zTopA, i), array.remove(zBotA, i), array.remove(zDemA, i)
+                    array.remove(zGrdA, i), array.remove(zPatA, i), array.remove(zBarA, i)
+                    array.remove(zFrmA, i), array.remove(zTimA, i), array.remove(zBseA, i), array.remove(zInA, i)
+
+        [okZ, whyZ, zTop, zBot, isDem, g, pat, lft, nBase] = detectZone(ao, ah, al, ac, ab)
+        int verdict = whyZ
+
+        if okZ
+            sideOk  = isDem ? showDemand : showSupply
+            gradeOk = g <= minGradeN()
+
+            dup = false
+            if skipDup and array.size(zTopA) > 0
+                for j = 0 to array.size(zTopA) - 1
+                    if array.get(zDemA, j) == isDem and array.get(zTopA, j) == zTop and array.get(zBotA, j) == zBot
+                        dup := true
+
+            bornDead = isDem ? c < zBot : c > zTop
+            verdict := not sideOk ? 10 : not gradeOk ? 9 : dup ? 11 : bornDead ? 12 : 0
+
+            if verdict == 0
+                array.push(zTopA, zTop), array.push(zBotA, zBot), array.push(zDemA, isDem)
+                array.push(zGrdA, g), array.push(zPatA, pat)
+                array.push(zBarA, lft), array.push(zFrmA, bar_index), array.push(zTimA, time)
+                array.push(zBseA, nBase), array.push(zInA, false)
+                if alertNew
+                    alert(tfLbl + " " + (isDem ? "DEMAND" : "SUPPLY") + " " + pat + " grade " + gradeTxt(g) + " formed  " + str.tostring(zBot, format.mintick) + " - " + str.tostring(zTop, format.mintick), alert.freq_once_per_bar)
+
+        if dbg and markRejects and verdict >= 3
+            label.new(bar_index, high, whyTxt(verdict) + "  b" + str.tostring(nBase), style = label.style_label_down, color = color.new(color.red, 15), textcolor = color.white, size = size.tiny, yloc = yloc.abovebar)
+
+        if dbg and markStored and verdict == 0
+            label.new(bar_index, low, (isDem ? "D " : "S ") + gradeTxt(g) + " " + pat + " b" + str.tostring(nBase), style = label.style_label_up, color = color.new(color.green, 15), textcolor = color.white, size = size.tiny, yloc = yloc.belowbar)
+
+        if dbg and (logAll or verdict != 2)
+            array.push(logA, dstr(time))
+            array.push(logB, (verdict == 0 ? (isDem ? "D " : "S ") + gradeTxt(g) + " " + pat + " b" + str.tostring(nBase) + "  STORED" : whyTxt(verdict) + (verdict >= 9 ? "  " + (isDem ? "D " : "S ") + str.tostring(zBot, format.mintick) + "-" + str.tostring(zTop, format.mintick) : "  b" + str.tostring(nBase))))
+
+        while array.size(logA) > 12
+            array.shift(logA), array.shift(logB)
+
+        while array.size(zTopA) > storeCap
+            array.shift(zTopA), array.shift(zBotA), array.shift(zDemA)
+            array.shift(zGrdA), array.shift(zPatA), array.shift(zBarA)
+            array.shift(zFrmA), array.shift(zTimA), array.shift(zBseA), array.shift(zInA)
+
+    // ================================================================== RENDER
+    int liveN = array.size(zTopA)
+    var label liveLbl = na
+
+    float curveHi   = na
+    float curveLo   = na
+    int   curveLftS = na    // anchor TIME of the supply zone behind the HIGH band
+    int   curveLftD = na    // anchor TIME of the demand zone behind the LOW band
+    bool  provHi    = false
+    bool  provLo    = false
+    int   supFrm    = -1
+    int   demFrm    = -1
+
+    drawBoxes = drawZones and not (curveOn and hideBoxes)
+
+    if barstate.islast
+        for k = 0 to 13
+            bxk = array.get(pool, k)
+            box.set_bgcolor(bxk, color.new(color.gray, 100))
+            box.set_border_color(bxk, color.new(color.gray, 100))
+            box.set_text(bxk, "")
+        for k = 0 to 2
+            line.set_color(array.get(mline, k), color.new(color.gray, 100))
+
+        // ------------------------- latest CONFIRMED zone still holding, per side
+        if drawCurve and liveN > 0
+            for q = 0 to liveN - 1
+                frm  = array.get(zFrmA, q)
+                zbot = array.get(zBotA, q)
+                ztop = array.get(zTopA, q)
+                if array.get(zDemA, q)
+                    holds = not skipBroken or close >= zbot
+                    if holds and frm > demFrm
+                        demFrm := frm
+                        curveLo := zbot
+                        curveLftD := array.get(zBarA, q)
+                else
+                    holds = not skipBroken or close <= ztop
+                    if holds and frm > supFrm
+                        supFrm := frm
+                        curveHi := ztop
+                        curveLftS := array.get(zBarA, q)
+
+        // ----------------------------------------------------- stored zone boxes
+        slot = 0
+        if drawBoxes
+            for side = 0 to 1
+                wantDem = side == 0
+                if (wantDem ? showDemand : showSupply) and liveN > 0
+                    used = array.new_bool(liveN, false)
+
+                    picks = 0
+                    while picks < nearN
+                        int best = -1
+                        float bestScore = -1e18
+                        for q = 0 to liveN - 1
+                            if not array.get(used, q) and array.get(zDemA, q) == wantDem
+                                float sc = 0.0
+                                if pickLatest()
+                                    sc := float(array.get(zFrmA, q))
+                                else
+                                    tp = array.get(zTopA, q)
+                                    bt = array.get(zBotA, q)
+                                    d  = close >= bt and close <= tp ? 0.0 : wantDem ? close - tp : bt - close
+                                    dd = d < 0 ? 1e17 : d
+                                    sc := -dd
+                                if sc > bestScore
+                                    bestScore := sc
+                                    best := q
+                        if best == -1
+                            picks := nearN
+                        else
+                            array.set(used, best, true)
+                            picks += 1
+                            if slot <= 9
+                                tp = array.get(zTopA, best)
+                                bt = array.get(zBotA, best)
+                                gg = array.get(zGrdA, best)
+                                bxk = array.get(pool, slot)
+                                box.set_left(bxk, anchorLeft ? array.get(zBarA, best) : time - 30 * barMs)
+                                box.set_right(bxk, time)
+                                box.set_top(bxk, tp)
+                                box.set_bottom(bxk, bt)
+                                box.set_bgcolor(bxk, zoneCol(wantDem, gg))
+                                box.set_border_color(bxk, bordCol(wantDem))
+                                box.set_border_style(bxk, line.style_solid)
+                                box.set_text_color(bxk, color.new(wantDem ? #0F6E56 : #993C1D, 10))
+                                box.set_text_size(bxk, txtSz())
+                                box.set_text_valign(bxk, wantDem ? text.align_bottom : text.align_top)
+                                box.set_text(bxk, showText ? (wantDem ? "D" : "S") + " · " + gradeTxt(gg) + " · " + array.get(zPatA, best) + " · " + tfLbl : "")
+                                slot += 1
+
+        // ------------------------------------------- LIVE (unconfirmed) candle
+        if not na(liveLbl)
+            label.delete(liveLbl)
+
+        if allowLive and enabled and not na(lo) and not na(lh) and not na(ll) and not na(lc) and not na(lt) and array.size(ao) >= 2
+            tao = array.copy(ao), tah = array.copy(ah), tal = array.copy(al), tac = array.copy(ac), tab = array.copy(ab)
+            array.push(tao, lo), array.push(tah, lh), array.push(tal, ll), array.push(tac, lc), array.push(tab, lt)
+
+            [okL, whyL, ltop, lbot, ldem, lg, lpat, llft, lbase] = detectZone(tao, tah, tal, tac, tab)
+            int verdictL = whyL
+
+            if okL
+                sideOkL  = ldem ? showDemand : showSupply
+                gradeOkL = lg <= minGradeN()
+                deadL    = ldem ? lc < lbot : lc > ltop
+
+                dupL = false
+                if skipDup and array.size(zTopA) > 0
+                    for j = 0 to array.size(zTopA) - 1
+                        if array.get(zDemA, j) == ldem and array.get(zTopA, j) == ltop and array.get(zBotA, j) == lbot
+                            dupL := true
+
+                verdictL := not sideOkL ? 10 : not gradeOkL ? 9 : dupL ? 11 : deadL ? 12 : 0
+
+                if verdictL == 0
+                    if drawCurve
+                        if ldem
+                            if curveUseLive or na(curveLo)
+                                curveLo := lbot
+                                curveLftD := llft
+                                provLo := true
+                        else
+                            if curveUseLive or na(curveHi)
+                                curveHi := ltop
+                                curveLftS := llft
+                                provHi := true
+
+                    if drawBoxes
+                        bxL = array.get(pool, ldem ? 10 : 11)
+                        box.set_left(bxL, anchorLeft ? llft : time - 30 * barMs)
+                        box.set_right(bxL, time)
+                        box.set_top(bxL, ltop)
+                        box.set_bottom(bxL, lbot)
+                        box.set_bgcolor(bxL, zoneCol(ldem, lg))
+                        box.set_border_color(bxL, bordCol(ldem))
+                        box.set_border_style(bxL, line.style_dashed)
+                        box.set_text_color(bxL, color.new(ldem ? #0F6E56 : #993C1D, 10))
+                        box.set_text_size(bxL, txtSz())
+                        box.set_text_valign(bxL, ldem ? text.align_bottom : text.align_top)
+                        box.set_text(bxL, showText ? (ldem ? "D" : "S") + " · " + gradeTxt(lg) + " · " + lpat + " · " + tfLbl + " ?" : "")
+
+            if dbg and markRejects and verdictL >= 3
+                liveLbl := label.new(bar_index, high, "LIVE: " + whyTxt(verdictL) + "  b" + str.tostring(lbase), style = label.style_label_down, color = color.new(color.orange, 15), textcolor = color.black, size = size.tiny, yloc = yloc.abovebar)
+
+        // ==================================================== THE CURVE
+        if drawCurve and curveOn and not na(curveHi) and not na(curveLo) and curveHi > curveLo
+            step  = (curveHi - curveLo) / 5.0
+            hiBot = curveHi - step          // 0.8
+            loTop = curveLo + step          // 0.2
+
+            lftS = na(curveLftS) ? time - 60 * barMs : curveLftS
+            lftD = na(curveLftD) ? time - 60 * barMs : curveLftD
+
+            bxHi = array.get(pool, 12)
+            box.set_left(bxHi, lftS)
+            box.set_right(bxHi, time)
+            box.set_top(bxHi, curveHi)
+            box.set_bottom(bxHi, hiBot)
+            box.set_bgcolor(bxHi, colHiBand)
+            box.set_border_color(bxHi, color.new(#993C1D, 30))
+            box.set_border_style(bxHi, provHi ? line.style_dashed : line.style_solid)
+            box.set_text_color(bxHi, color.new(#993C1D, 10))
+            box.set_text_size(bxHi, txtSz())
+            box.set_text_valign(bxHi, text.align_top)
+            box.set_text(bxHi, curveLbl ? "HIGH OF CURVE · " + tfLbl + " · " + str.tostring(hiBot, format.mintick) + " - " + str.tostring(curveHi, format.mintick) + (provHi ? "  ?" : "") : "")
+
+            bxLo = array.get(pool, 13)
+            box.set_left(bxLo, lftD)
+            box.set_right(bxLo, time)
+            box.set_top(bxLo, loTop)
+            box.set_bottom(bxLo, curveLo)
+            box.set_bgcolor(bxLo, colLoBand)
+            box.set_border_color(bxLo, color.new(#0F6E56, 30))
+            box.set_border_style(bxLo, provLo ? line.style_dashed : line.style_solid)
+            box.set_text_color(bxLo, color.new(#0F6E56, 10))
+            box.set_text_size(bxLo, txtSz())
+            box.set_text_valign(bxLo, text.align_bottom)
+            box.set_text(bxLo, curveLbl ? "LOW OF CURVE · " + tfLbl + " · " + str.tostring(curveLo, format.mintick) + " - " + str.tostring(loTop, format.mintick) + (provLo ? "  ?" : "") : "")
+
+            if showMids
+                lftM = math.min(lftS, lftD)
+                for k = 0 to 2
+                    lv = curveLo + step * (k + 2)      // 0.4, 0.6, 0.8
+                    ln = array.get(mline, k)
+                    line.set_xy1(ln, lftM, lv)
+                    line.set_xy2(ln, time, lv)
+                    line.set_color(ln, colMid)
+
+            nowHi = high >= hiBot and low <= curveHi
+            nowLo = high >= curveLo and low <= loTop
+            if alertBand and nowHi and not inHiBand
+                alert(tfLbl + " price entered HIGH OF CURVE " + str.tostring(hiBot, format.mintick) + " - " + str.tostring(curveHi, format.mintick), alert.freq_once_per_bar)
+            if alertBand and nowLo and not inLoBand
+                alert(tfLbl + " price entered LOW OF CURVE " + str.tostring(curveLo, format.mintick) + " - " + str.tostring(loTop, format.mintick), alert.freq_once_per_bar)
+            inHiBand := nowHi
+            inLoBand := nowLo
+
+    // ------------------------------------------------------------ debug tables
+    var table logTb = na
+    var table dmpTb = na
+
+    if dbg and showLog and barstate.islast
+        if na(logTb)
+            logTb := table.new(position.bottom_left, 2, 13, border_width = 1, bgcolor = color.new(color.black, 80))
+        table.cell(logTb, 0, 0, "EVENT LOG " + tfLbl, text_size = size.tiny, text_color = color.orange)
+        table.cell(logTb, 1, 0, "verdict",            text_size = size.tiny, text_color = color.orange)
+        nL = array.size(logA)
+        for r = 1 to 12
+            idx = nL - r
+            hasIt = idx >= 0
+            table.cell(logTb, 0, r, hasIt ? array.get(logA, idx) : "", text_size = size.tiny, text_color = color.silver)
+            table.cell(logTb, 1, r, hasIt ? array.get(logB, idx) : "", text_size = size.tiny, text_color = hasIt and str.contains(array.get(logB, idx), "STORED") ? color.lime : color.silver)
+
+    if dbg and showDump and barstate.islast
+        if na(dmpTb)
+            dmpTb := table.new(position.bottom_right, 5, 11, border_width = 1, bgcolor = color.new(color.black, 80))
+        table.cell(dmpTb, 0, 0, "formed", text_size = size.tiny, text_color = color.orange)
+        table.cell(dmpTb, 1, 0, "side",   text_size = size.tiny, text_color = color.orange)
+        table.cell(dmpTb, 2, 0, "gr",     text_size = size.tiny, text_color = color.orange)
+        table.cell(dmpTb, 3, 0, "base",   text_size = size.tiny, text_color = color.orange)
+        table.cell(dmpTb, 4, 0, "low - high", text_size = size.tiny, text_color = color.orange)
+        for r = 1 to 10
+            idx = liveN - r
+            hasIt = idx >= 0
+            dem = hasIt ? array.get(zDemA, idx) : true
+            table.cell(dmpTb, 0, r, hasIt ? dstr(array.get(zTimA, idx)) : "", text_size = size.tiny, text_color = color.silver)
+            table.cell(dmpTb, 1, r, hasIt ? (dem ? "D" : "S") : "", text_size = size.tiny, text_color = hasIt ? (dem ? color.lime : color.red) : color.silver)
+            table.cell(dmpTb, 2, r, hasIt ? gradeTxt(array.get(zGrdA, idx)) : "", text_size = size.tiny, text_color = color.silver)
+            table.cell(dmpTb, 3, r, hasIt ? str.tostring(array.get(zBseA, idx)) : "", text_size = size.tiny, text_color = color.silver)
+            table.cell(dmpTb, 4, r, hasIt ? str.tostring(array.get(zBotA, idx), format.mintick) + " - " + str.tostring(array.get(zTopA, idx), format.mintick) : "", text_size = size.tiny, text_color = color.silver)
+
+    // --------------------------------------------------------- touch alerting
+    if liveN > 0 and alertTouch and drawZones and barstate.isconfirmed
+        for q = 0 to liveN - 1
+            tp = array.get(zTopA, q)
+            bt = array.get(zBotA, q)
+            inNow = high >= bt and low <= tp
+            if inNow and not array.get(zInA, q)
+                alert(tfLbl + " price entered " + (array.get(zDemA, q) ? "DEMAND" : "SUPPLY") + " " + gradeTxt(array.get(zGrdA, q)) + " zone " + str.tostring(bt, format.mintick) + " - " + str.tostring(tp, format.mintick), alert.freq_once_per_bar)
+            array.set(zInA, q, inNow)
+
+    liveN
+
+// ============================== HTF FEEDS ====================================
+// Returns the PREVIOUS completed HTF candle with its OPEN TIME (for the store),
+// plus the CURRENT, still-forming HTF candle with its open time (live pass).
+
+htf(string tf, bool on) =>
+    [o, h, l, c, t] = request.security(syminfo.tickerid, tf, [open, high, low, close, time], lookahead = barmerge.lookahead_off)
+    isNew = not na(t) and not na(t[1]) and t != t[1]
+    [o[1], h[1], l[1], c[1], t[1], isNew and on, o, h, l, c, t]
+
+[o1, h1, l1, c1, t1, n1, lo1, lh1, ll1, lc1, lt1] = htf(tf1, useTF1)
+[o2, h2, l2, c2, t2, n2, lo2, lh2, ll2, lc2, lt2] = htf(tf2, useTF2)
+[o3, h3, l3, c3, t3, n3, lo3, lh3, ll3, lc3, lt3] = htf(tf3, useTF3)
+[o4, h4, l4, c4, t4, n4, lo4, lh4, ll4, lc4, lt4] = htf(tf4, useTF4)
+[o5, h5, l5, c5, t5, n5, lo5, lh5, ll5, lc5, lt5] = htf(tf5, useTF5)
+
+// dedicated feed for the curve's timeframe
+[oC, hC, lC, cC, tC, nC, loC, lhC, llC, lcC, ltC] = htf(curveTF, curveOn)
+
+chartLbl = timeframe.period
+
+// zone-box engines (no curve)
+cnt0 = engine(barstate.isconfirmed, open, high, low, close, time, open, high, low, close, time, chartLbl, useChart, true,  true, false)
+cnt1 = engine(n1, o1, h1, l1, c1, t1, lo1, lh1, ll1, lc1, lt1, tf1, useTF1, false, true, false)
+cnt2 = engine(n2, o2, h2, l2, c2, t2, lo2, lh2, ll2, lc2, lt2, tf2, useTF2, false, true, false)
+cnt3 = engine(n3, o3, h3, l3, c3, t3, lo3, lh3, ll3, lc3, lt3, tf3, useTF3, false, true, false)
+cnt4 = engine(n4, o4, h4, l4, c4, t4, lo4, lh4, ll4, lc4, lt4, tf4, useTF4, false, true, false)
+cnt5 = engine(n5, o5, h5, l5, c5, t5, lo5, lh5, ll5, lc5, lt5, tf5, useTF5, false, true, false)
+
+// curve engine — its own store, its own timeframe, draws the two bands only
+cntC = engine(nC, oC, hC, lC, cC, tC, loC, lhC, llC, lcC, ltC, curveTF, curveOn, false, false, true)
+
+// ============================== BASE CANDLE PAINT ============================
+
+barcolor(paintBase and isBoringC(open, high, low, close) ? color.new(#378ADD, 0) : na)
+
+// ============================== TABLE ========================================
+
+var table tb = table.new(position.top_right, 2, 8, border_width = 1)
+if showTable and barstate.islast
+    table.cell(tb, 0, 0, "TF",   text_size = size.tiny, text_color = color.gray)
+    table.cell(tb, 1, 0, "Live", text_size = size.tiny, text_color = color.gray)
+    table.cell(tb, 0, 1, chartLbl, text_size = size.tiny, text_color = useChart ? color.new(#378ADD, 0) : color.gray)
+    table.cell(tb, 1, 1, useChart ? str.tostring(cnt0) : "-", text_size = size.tiny, text_color = color.gray)
+    table.cell(tb, 0, 2, tf1, text_size = size.tiny, text_color = useTF1 ? color.new(#378ADD, 0) : color.gray)
+    table.cell(tb, 1, 2, useTF1 ? str.tostring(cnt1) : "-", text_size = size.tiny, text_color = color.gray)
+    table.cell(tb, 0, 3, tf2, text_size = size.tiny, text_color = useTF2 ? color.new(#378ADD, 0) : color.gray)
+    table.cell(tb, 1, 3, useTF2 ? str.tostring(cnt2) : "-", text_size = size.tiny, text_color = color.gray)
+    table.cell(tb, 0, 4, tf3, text_size = size.tiny, text_color = useTF3 ? color.new(#378ADD, 0) : color.gray)
+    table.cell(tb, 1, 4, useTF3 ? str.tostring(cnt3) : "-", text_size = size.tiny, text_color = color.gray)
+    table.cell(tb, 0, 5, tf4, text_size = size.tiny, text_color = useTF4 ? color.new(#378ADD, 0) : color.gray)
+    table.cell(tb, 1, 5, useTF4 ? str.tostring(cnt4) : "-", text_size = size.tiny, text_color = color.gray)
+    table.cell(tb, 0, 6, tf5, text_size = size.tiny, text_color = useTF5 ? color.new(#378ADD, 0) : color.gray)
+    table.cell(tb, 1, 6, useTF5 ? str.tostring(cnt5) : "-", text_size = size.tiny, text_color = color.gray)
+    table.cell(tb, 0, 7, "curve " + curveTF, text_size = size.tiny, text_color = curveOn ? color.new(#D85A30, 0) : color.gray)
+    table.cell(tb, 1, 7, curveOn ? str.tostring(cntC) : "-", text_size = size.tiny, text_color = color.gray)
